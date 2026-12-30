@@ -1,0 +1,168 @@
+/// Turns a verdict into words. The Terminal and the browser both show exactly this.
+namespace webhook_breaker
+
+@derive(std.Json, Eq)
+pub struct Step {
+    /// What happened, for drawing: `pay`, `lose`, `deliver_paid` and so on.
+    pub kind: str
+    pub title: str
+    pub detail: str
+    /// This step is one of the switched-on failures.
+    pub fault: bool
+    pub charges: u8
+    pub shipments: u8
+    /// Webhooks still on their way after this step.
+    pub waiting: u8
+    /// What the shop has written down about the order.
+    pub record: str
+}
+
+@derive(std.Json, Eq)
+pub struct Report {
+    /// `safe`, `broken` or `unfinished`.
+    pub verdict: str
+    pub headline: str
+    pub advice: str
+    /// The fix that `advice` recommends, as `--fix` spells it.
+    pub fix: str
+    pub situations: u64
+    pub steps: Vec<Step>
+}
+
+pub fn report(setup: Setup) -> Report {
+    match search(setup) {
+        .Safe { situations } => Report {
+            verdict: "safe"
+            headline: "No rule broke"
+            advice: checked(setup, situations)
+            fix: ""
+            situations
+            steps: []
+        }
+        .Broken { rule, actions } => Report {
+            verdict: "broken"
+            headline: headline(rule)
+            advice: advice(setup, rule, actions)
+            fix: fix_for(setup, rule, actions)
+            situations: 0
+            steps: replay(setup, actions)
+        }
+        .Unfinished => Report {
+            verdict: "unfinished"
+            headline: "The search did not finish"
+            advice: "This is a bug in Webhook Breaker, not a result."
+            fix: ""
+            situations: 0
+            steps: []
+        }
+    }
+}
+
+priv fn headline(rule: Rule) -> str {
+    match rule {
+        .ChargedTwice => "The customer was charged twice"
+        .ShippedTwice => "The order was shipped twice"
+        .ShippedAfterRefund => "A refunded order was shipped"
+        .PaidNeverShipped => "The customer paid and nothing will ever ship"
+    }
+}
+
+priv fn checked(setup: Setup, situations: u64) -> str {
+    if (setup.failures == Failures {}) { return "Checked all ${situations} situations. Switch on a failure to make it harder." }
+    "Checked all ${situations} situations this setup can reach, with each failure happening up to ${LIMIT} times."
+}
+
+priv fn fix_for(setup: Setup, rule: Rule, actions: Vec<Action>) -> str {
+    match rule {
+        .ChargedTwice => "idempotency"
+        .ShippedAfterRefund => "verify"
+        .PaidNeverShipped => "cleanup"
+        .ShippedTwice if setup.fixes.dedupe || actions.contains(.CrashWhileShipping) => "idempotency"
+        .ShippedTwice => "dedupe"
+    }
+}
+
+priv fn kind(a: Action) -> str {
+    match a {
+        .Pay => "pay"
+        .Duplicate => "duplicate"
+        .PayAgain => "pay_again"
+        .Lose => "lose"
+        .DeliverPaid => "deliver_paid"
+        .CrashWhileShipping => "crash"
+        .Refund => "refund"
+        .DeliverRefund => "deliver_refund"
+        .Cleanup => "cleanup"
+    }
+}
+
+priv fn advice(setup: Setup, rule: Rule, actions: Vec<Action>) -> str {
+    match rule {
+        .ChargedTwice => "Idempotency keys fix this: a second attempt returns the first payment."
+        .ShippedAfterRefund => "Checking the payment's current status before shipping fixes this. The webhook only says what was true when it was sent."
+        .PaidNeverShipped => "A cleanup job fixes this. No amount of care in the webhook handler helps when the webhook never comes."
+        .ShippedTwice if setup.fixes.dedupe => "Remembering handled webhooks isn't enough here: the shop never got to write this one down. An idempotency key on the shipment fixes it."
+        .ShippedTwice if actions.contains(.CrashWhileShipping) => "An idempotency key on the shipment fixes this. Remembering handled webhooks would not, because the crash comes before the shop writes anything down."
+        .ShippedTwice => "Remembering handled webhooks fixes this. So does an idempotency key on the shipment."
+    }
+}
+
+priv fn replay(setup: Setup, actions: Vec<Action>) -> Vec<Step> {
+    let steps: Vec<Step> = []
+    let s = Shop {}
+    for a in actions {
+        let (title, detail) = describe(setup, s, a)
+        s = after(setup, s, a)
+        steps.push(Step {
+            kind: kind(a)
+            title
+            detail
+            fault: is_fault(a)
+            charges: s.charges
+            shipments: s.shipments
+            waiting: s.paid_waiting + s.refund_waiting
+            record: record(s)
+        })
+    }
+    steps
+}
+
+priv fn is_fault(a: Action) -> bool {
+    match a {
+        .Duplicate | .PayAgain | .Lose | .CrashWhileShipping => true
+        _ => false
+    }
+}
+
+priv fn record(s: Shop) -> str {
+    if s.marked_refunded { return "refunded" }
+    if s.marked_paid { "paid" } else { "unpaid" }
+}
+
+/// What happens when the shop acts on a "payment succeeded" webhook in situation `s`.
+priv fn describe(setup: Setup, s: Shop, a: Action) -> (str, str) {
+    let again = s.shipments > 0
+    let keyed = setup.fixes.idempotency
+    match a {
+        .Pay => ("The customer pays", "The provider takes the money and sends a \"payment succeeded\" webhook.")
+        .Duplicate => ("The provider sends the webhook again", "Now there is one more copy of the same \"payment succeeded\" webhook on its way.")
+        .PayAgain if keyed => ("The webhook is slow, so the customer pays again", "The shop sends the same idempotency key, so the provider returns the first payment instead of taking another.")
+        .PayAgain => ("The webhook is slow, so the customer pays again", "The shop still says \"unpaid\". The provider sees a new payment and takes the money again.")
+        .Lose => ("The \"payment succeeded\" webhook is lost", "It never reaches the shop.")
+        .DeliverPaid if setup.fixes.dedupe && s.marked_paid => ("The \"payment succeeded\" webhook arrives", "The shop has already handled this payment and ignores it.")
+        .DeliverPaid if setup.fixes.verify && s.refunded => ("The \"payment succeeded\" webhook arrives", "The shop asks the provider, sees the refund, and ships nothing.")
+        .DeliverPaid if again && keyed => ("The \"payment succeeded\" webhook arrives", "The shop asks for the shipment with the same key, so no second parcel goes out.")
+        .DeliverPaid if again => ("The \"payment succeeded\" webhook arrives", "The shop treats it as new and ships another parcel.")
+        .DeliverPaid if s.marked_refunded => ("The \"payment succeeded\" webhook arrives", "It was sent before the refund but arrives after it. The shop believes it and ships.")
+        .DeliverPaid => ("The \"payment succeeded\" webhook arrives", "The shop ships the order and writes down that it is paid.")
+        .CrashWhileShipping if again && keyed => ("The server crashes again", "The same key means no second parcel, but nothing is written down. The provider will send the webhook again.")
+        .CrashWhileShipping if again => ("The server ships again, then crashes again", "Nothing is written down, so the shop doesn't know about either parcel.")
+        .CrashWhileShipping => ("The server crashes halfway through the webhook", "The parcel is already on its way, but the shop hasn't written anything down. The provider will send the webhook again.")
+        .Refund => ("The payment is refunded", "The provider returns the money and sends a \"refunded\" webhook.")
+        .DeliverRefund if s.paid_waiting > 0 => ("The \"refunded\" webhook arrives first", "It overtook the \"payment succeeded\" webhook, which is still on its way.")
+        .DeliverRefund => ("The \"refunded\" webhook arrives", "The shop marks the order as refunded.")
+        .Cleanup if again && keyed => ("The cleanup job runs", "It finds a paid order the shop never wrote down. The same key means no second parcel goes out.")
+        .Cleanup if again => ("The cleanup job runs", "It finds a paid order the shop never wrote down and ships it, not knowing a parcel already went out.")
+        .Cleanup => ("The cleanup job runs", "It finds a paid order the shop never wrote down, and ships it.")
+    }
+}

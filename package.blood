@@ -1,0 +1,10 @@
+/// Webhook Breaker: finds the shortest way a webhook flow can go wrong.
+Package {
+    name: "webhook_breaker"
+    version: "1.0.0"
+    entry: "webhook_breaker.main"
+    ffi: Ffi { symbols: ["wb_*"] }
+    deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

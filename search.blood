@@ -1,0 +1,40 @@
+/// Tries every order of events with Blood's `verify` package.
+namespace webhook_breaker
+
+pub enum Verdict {
+    /// Every reachable situation was checked and no rule broke.
+    Safe { situations: u64 },
+    /// The shortest run that breaks a rule.
+    Broken { rule: Rule, actions: Vec<Action> },
+    /// The search did not finish. This is never treated as safe.
+    Unfinished,
+}
+
+@derive(Copy)
+priv struct Flow { setup: Setup }
+
+impl verify.Model<Shop, Action> for Flow {
+    fn init(_m: Flow, mut out: Vec<Shop>) { out.push(Shop {}) }
+    fn actions(m: Flow, s: Shop, mut out: Vec<Action>) { next_actions(m.setup, s, mut out) }
+    fn step(m: Flow, s: Shop, a: Action) -> Option<Shop> { .Some(after(m.setup, s, a)) }
+    fn check(m: Flow, s: Shop, mut broken: Vec<verify.FailureId>) {
+        if broken_rule(m.setup, s) is .Some(_) { broken.push(verify.FailureId.invariant("rule", .Custom("broken"))) }
+    }
+}
+
+/// Checks one setup.
+pub fn search(setup: Setup) -> Verdict {
+    let found = verify.spec<Flow, Shop, Action>(Flow { setup }).try_explore(.{ name: "shop" })
+    match found.verdict {
+        .Proved { .. } => .Safe { situations: found.space.states_len() },
+        .Violated { witness: .Trace { steps, .. }, .. } => {
+            let s = Shop {}
+            for a in steps { s = after(setup, s, a) }
+            match broken_rule(setup, s) {
+                .Some(rule) => .Broken { rule, actions: steps.clone() },
+                .None => .Unfinished,
+            }
+        }
+        _ => .Unfinished,
+    }
+}

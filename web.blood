@@ -1,0 +1,30 @@
+/// What the browser calls.
+namespace webhook_breaker.web
+
+/// The setup in `bits`: five failures, then four fixes, lowest bit first.
+pub fn setup_of(bits: u32) -> webhook_breaker.Setup {
+    webhook_breaker.Setup {
+        failures: webhook_breaker.Failures {
+            duplicate: bits & 1 != 0
+            late: bits & 2 != 0
+            lost: bits & 4 != 0
+            reorder: bits & 8 != 0
+            crash: bits & 16 != 0
+        }
+        fixes: webhook_breaker.Fixes {
+            dedupe: bits & 32 != 0
+            idempotency: bits & 64 != 0
+            verify: bits & 128 != 0
+            cleanup: bits & 256 != 0
+        }
+    }
+}
+
+/// Writes the report as JSON to `out` if it fits. Returns its whole length.
+@export("wb_check")
+pub fn check(bits: u32, mut out: [u8]) -> u32 {
+    let text = std.json.encode(webhook_breaker.report(setup_of(bits)))
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() <= out.len() { let _ = std.slice.copy_bytes(mut out, bytes) }
+    bytes.len().to_u32()
+}

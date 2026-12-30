@@ -1,0 +1,113 @@
+namespace webhook_breaker
+
+priv fn setup(bits: u32) -> Setup { webhook_breaker.web.setup_of(bits) }
+
+priv fn rule_of(bits: u32) -> Option<Rule> {
+    match search(setup(bits)) { .Broken { rule, .. } => .Some(rule), _ => .None }
+}
+
+priv fn moves(bits: u32) -> Vec<Action> {
+    match search(setup(bits)) { .Broken { actions, .. } => actions, _ => [] }
+}
+
+const DUPLICATE: u32 = 1
+const LATE: u32 = 2
+const LOST: u32 = 4
+const REORDER: u32 = 8
+const CRASH: u32 = 16
+const DEDUPE: u32 = 32
+const IDEMPOTENCY: u32 = 64
+const VERIFY: u32 = 128
+const CLEANUP: u32 = 256
+
+test "a normal day breaks nothing" { assert search(setup(0)) is .Safe { .. } }
+
+test "each failure breaks the rule it is known for, in the fewest steps" {
+    assert rule_of(DUPLICATE) == .Some(.ShippedTwice)
+    assert moves(DUPLICATE) == [.Pay, .Duplicate, .DeliverPaid, .DeliverPaid]
+    assert rule_of(LATE) == .Some(.ChargedTwice)
+    assert moves(LATE) == [.Pay, .PayAgain]
+    assert rule_of(LOST) == .Some(.PaidNeverShipped)
+    assert moves(LOST) == [.Pay, .Lose]
+    assert rule_of(REORDER) == .Some(.ShippedAfterRefund)
+    assert moves(REORDER) == [.Pay, .Refund, .DeliverRefund, .DeliverPaid]
+    assert rule_of(CRASH) == .Some(.ShippedTwice)
+    assert moves(CRASH) == [.Pay, .CrashWhileShipping, .DeliverPaid]
+}
+
+test "remembering webhooks does not survive a crash" {
+    assert rule_of(DUPLICATE | DEDUPE) == .None
+    assert rule_of(CRASH | DEDUPE) == .Some(.ShippedTwice)
+    assert rule_of(CRASH | IDEMPOTENCY) == .None
+}
+
+priv fn has(bits: u32, bit: u32) -> bool { bits & bit != 0 }
+
+/// Which fixes each failure needs, worked out by hand and checked against all 512 setups.
+priv fn should_be_safe(bits: u32) -> bool {
+    (!has(bits, DUPLICATE) || has(bits, DEDUPE) || has(bits, IDEMPOTENCY))
+        && (!has(bits, LATE) || has(bits, IDEMPOTENCY))
+        && (!has(bits, LOST) || has(bits, CLEANUP))
+        && (!has(bits, REORDER) || has(bits, VERIFY))
+        && (!has(bits, CRASH) || has(bits, IDEMPOTENCY))
+}
+
+test "every one of the 512 setups gives the expected answer" {
+    for bits in 0u32..512 {
+        match search(setup(bits)) {
+            .Safe { .. } => { assert should_be_safe(bits) }
+            .Broken { .. } => { assert !should_be_safe(bits) }
+            .Unfinished => { assert false }
+        }
+    }
+}
+
+test "every replay ends exactly when a rule breaks" {
+    for bits in 0u32..512 {
+        let s = Shop {}
+        let steps = moves(bits)
+        for i in 0..steps.len() {
+            assert broken_rule(setup(bits), s) == .None
+            let allowed: Vec<Action> = []
+            next_actions(setup(bits), s, mut allowed)
+            assert allowed.contains(steps[i])
+            s = after(setup(bits), s, steps[i])
+        }
+        assert steps.is_empty() || broken_rule(setup(bits), s).is_some()
+    }
+}
+
+test "switching on the recommended fix, one at a time, always ends safe" {
+    for start in 0u32..512 {
+        let bits = start
+        let rounds: u64 = 0
+        while rule_of(bits).is_some() {
+            let fix = match report(setup(bits)).fix { "dedupe" => DEDUPE, "idempotency" => IDEMPOTENCY, "verify" => VERIFY, "cleanup" => CLEANUP, _ => 0 }
+            assert fix != 0 && bits & fix == 0
+            bits |= fix
+            rounds += 1
+        }
+        assert rounds <= 4
+    }
+}
+
+test "fix names are read, and a wrong one is refused" {
+    assert parse_fixes("")? == Fixes {}
+    assert parse_fixes("dedupe, cleanup")? == Fixes { dedupe: true, cleanup: true }
+    let refused = try { let _ = parse_fixes("dedupe,magic")?; "" } catch { UnknownFix { name } => name }
+    assert refused == "magic"
+}
+
+test "the exit code says whether a rule broke" {
+    assert exit_code(report(setup(0))) == 0
+    assert exit_code(report(setup(LOST))) == 1
+}
+
+test "the browser gets the whole report, or its size when there is no room" {
+    let small: Vec<u8> = Vec.filled(4, 7)
+    let need = webhook_breaker.web.check(LOST, mut small)
+    assert need > 4 && small == [7, 7, 7, 7]
+    let room: Vec<u8> = Vec.filled(need.to_u64(), 0)
+    assert webhook_breaker.web.check(LOST, mut room) == need
+    assert std.json.decode<Report>(std.text.from_utf8(room)?)? == report(setup(LOST))
+}

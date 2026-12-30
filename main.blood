@@ -1,0 +1,87 @@
+/// The Terminal version.
+namespace webhook_breaker
+
+/// Finds the shortest way a webhook flow can go wrong. Exits 1 if a rule breaks.
+@derive(cli.Command)
+@cli.Command(name: "webhook-breaker")
+pub struct Options {
+    @cli.Command(help: "Webhooks can be sent twice")
+    duplicate: bool
+    @cli.Command(help: "Webhooks can be slow, so the customer pays again")
+    late: bool
+    @cli.Command(help: "Webhooks can get lost")
+    lost: bool
+    @cli.Command(help: "Webhooks can arrive out of order")
+    reorder: bool
+    @cli.Command(help: "The server can crash halfway through a webhook")
+    crash: bool
+    @cli.Command(help: "Switch on every failure")
+    all: bool
+    @cli.Command(help: "Fixes to switch on, separated by commas: dedupe, idempotency, verify, cleanup, all", value_name: "FIXES", default: "")
+    fix: str
+    @cli.Command(help: "Print the result as JSON")
+    json: bool
+}
+
+/// Reads `--fix`. Fails with the first name it does not know.
+pub fn parse_fixes(list: str) -> Fixes fails { UnknownFix } {
+    let fixes = Fixes {}
+    for raw in list.split(",") {
+        match raw.trim() {
+            "" => {}
+            "dedupe" => { fixes.dedupe = true }
+            "idempotency" => { fixes.idempotency = true }
+            "verify" => { fixes.verify = true }
+            "cleanup" => { fixes.cleanup = true }
+            "all" => { fixes = Fixes { dedupe: true, idempotency: true, verify: true, cleanup: true } }
+            other => fail UnknownFix { name: other }
+        }
+    }
+    fixes
+}
+
+pub struct UnknownFix { pub name: str }
+
+pub fn failures_of(o: Options) -> Failures {
+    Failures {
+        duplicate: o.duplicate || o.all
+        late: o.late || o.all
+        lost: o.lost || o.all
+        reorder: o.reorder || o.all
+        crash: o.crash || o.all
+    }
+}
+
+pub fn render(r: Report) -> str {
+    let out = "${r.headline}\n"
+    let n: u64 = 0
+    for step in r.steps {
+        n += 1
+        let mark = if step.fault { " !" } else { "  " }
+        out.push("\n$n.$mark ${step.title}\n     ${step.detail}\n")
+        out.push("     charges ${step.charges} | parcels ${step.shipments} | webhooks on the way ${step.waiting} | shop says ${step.record}\n")
+    }
+    out.push("\n${r.advice}\n")
+    out
+}
+
+/// 0: no rule broke. 1: a rule broke. 2: no answer.
+pub fn exit_code(r: Report) -> u8 {
+    match r.verdict { "safe" => 0, "broken" => 1, _ => 2 }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    try {
+        let o = cli.parse<Options>(std.os.args())?
+        let r = report(Setup { failures: failures_of(o), fixes: parse_fixes(o.fix)? })
+        std.sys.Stdio.write_out(if o.json { "${std.json.encode(r)}\n" } else { render(r) })?
+        exit_code(r)
+    } catch {
+        UnknownFix { name } => {
+            std.sys.Stdio.eprintln("webhook-breaker: there is no fix called '$name'. Use dedupe, idempotency, verify, cleanup or all.")
+            2
+        }
+        std.sys.IoError { .. } => 2,
+        u => cli.report(u),
+    }
+}

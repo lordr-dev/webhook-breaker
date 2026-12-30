@@ -1,0 +1,177 @@
+/// The shop, its payment provider and the webhooks between them, as one small state machine.
+///
+/// One customer places one order. Everything that can happen next is an `Action`; the checker tries
+/// them in every order. Nothing here talks to a real payment provider.
+namespace webhook_breaker
+
+/// How many times each switched-on failure may happen in one run.
+pub const LIMIT: u8 = 2
+
+/// The failures that are switched on.
+@derive(Copy, Eq)
+pub struct Failures {
+    pub duplicate: bool = false
+    pub late: bool = false
+    pub lost: bool = false
+    pub reorder: bool = false
+    pub crash: bool = false
+}
+
+/// The fixes that are switched on.
+@derive(Copy, Eq)
+pub struct Fixes {
+    pub dedupe: bool = false
+    pub idempotency: bool = false
+    pub verify: bool = false
+    pub cleanup: bool = false
+}
+
+/// One setup to check.
+@derive(Copy, Eq)
+pub struct Setup {
+    pub failures: Failures = Failures {}
+    pub fixes: Fixes = Fixes {}
+}
+
+@derive(Copy, Eq, Hash)
+pub struct Shop {
+    /// Payments the provider has taken.
+    pub charges: u8 = 0
+    /// The provider has given the money back.
+    pub refunded: bool = false
+    /// Copies of the "payment succeeded" and "refunded" webhooks still on their way.
+    pub paid_waiting: u8 = 0
+    pub refund_waiting: u8 = 0
+    /// What the shop has written down.
+    pub marked_paid: bool = false
+    pub marked_refunded: bool = false
+    /// Parcels sent.
+    pub shipments: u8 = 0
+    /// A parcel was sent after the shop had been told about the refund.
+    pub shipped_after_refund: bool = false
+    /// How often each failure has happened.
+    pub duplicates: u8 = 0
+    pub lates: u8 = 0
+    pub losses: u8 = 0
+    pub crashes: u8 = 0
+}
+
+@derive(Copy, Eq)
+pub enum Action {
+    Pay,
+    Duplicate,
+    PayAgain,
+    Lose,
+    DeliverPaid,
+    CrashWhileShipping,
+    Refund,
+    DeliverRefund,
+    Cleanup,
+}
+
+/// The rules, in the order they are reported.
+@derive(Copy, Eq)
+pub enum Rule {
+    ChargedTwice,
+    ShippedTwice,
+    ShippedAfterRefund,
+    PaidNeverShipped,
+}
+
+/// Whether the cleanup job would find this order: paid at the provider, not written down by the
+/// shop, and old enough that no webhook is still on its way.
+priv fn cleanup_due(setup: Setup, s: Shop) -> bool {
+    setup.fixes.cleanup && s.charges > 0 && !s.refunded && !s.marked_paid && s.paid_waiting == 0
+}
+
+/// Everything that can happen next.
+pub fn next_actions(setup: Setup, s: Shop, mut out: Vec<Action>) {
+    let on = setup.failures
+    if s.charges == 0 {
+        out.push(.Pay)
+        return
+    }
+    if s.paid_waiting > 0 {
+        out.push(.DeliverPaid)
+        if on.duplicate && s.duplicates < LIMIT { out.push(.Duplicate) }
+        if on.late && s.lates < LIMIT && !s.marked_paid && !s.refunded { out.push(.PayAgain) }
+        if on.lost && s.losses < LIMIT { out.push(.Lose) }
+        if on.crash && s.crashes < LIMIT && ships(setup, s) { out.push(.CrashWhileShipping) }
+    }
+    if !s.refunded { out.push(.Refund) }
+    // Webhooks arrive in the order they were sent unless that failure is switched on.
+    if s.refund_waiting > 0 && (on.reorder || s.paid_waiting == 0) { out.push(.DeliverRefund) }
+    if cleanup_due(setup, s) { out.push(.Cleanup) }
+}
+
+/// Whether handling a "payment succeeded" webhook now would ask for a parcel to be sent.
+pub fn ships(setup: Setup, s: Shop) -> bool {
+    if setup.fixes.dedupe && s.marked_paid { return false }
+    !(setup.fixes.verify && s.refunded)
+}
+
+/// Asks the warehouse for a parcel. With an idempotency key, asking again changes nothing.
+priv fn ship(setup: Setup, mut s: Shop) {
+    if setup.fixes.idempotency && s.shipments > 0 { return }
+    s.shipments += 1
+    if s.marked_refunded { s.shipped_after_refund = true }
+}
+
+/// The shop after `a`.
+pub fn after(setup: Setup, before: Shop, a: Action) -> Shop {
+    let s = before
+    match a {
+        .Pay => {
+            s.charges = 1
+            s.paid_waiting = 1
+        }
+        .Duplicate => {
+            s.duplicates += 1
+            s.paid_waiting += 1
+        }
+        .PayAgain => {
+            s.lates += 1
+            if !setup.fixes.idempotency {
+                s.charges += 1
+                s.paid_waiting += 1
+            }
+        }
+        .Lose => {
+            s.losses += 1
+            s.paid_waiting -= 1
+        }
+        .DeliverPaid => {
+            if ships(setup, s) { ship(setup, mut s) }
+            s.marked_paid = true
+            s.paid_waiting -= 1
+        }
+        // The parcel is sent, but nothing is written down, so the provider delivers it again.
+        .CrashWhileShipping => {
+            ship(setup, mut s)
+            s.crashes += 1
+        }
+        .Refund => {
+            s.refunded = true
+            s.refund_waiting = 1
+        }
+        .DeliverRefund => {
+            s.marked_refunded = true
+            s.refund_waiting -= 1
+        }
+        .Cleanup => {
+            ship(setup, mut s)
+            s.marked_paid = true
+        }
+    }
+    s
+}
+
+/// The first rule `s` breaks, if any.
+pub fn broken_rule(setup: Setup, s: Shop) -> Option<Rule> {
+    if s.charges > 1 { return .Some(.ChargedTwice) }
+    if s.shipments > 1 { return .Some(.ShippedTwice) }
+    if s.shipped_after_refund { return .Some(.ShippedAfterRefund) }
+    let nothing_coming = s.paid_waiting == 0 && !cleanup_due(setup, s)
+    if s.charges > 0 && !s.refunded && s.shipments == 0 && nothing_coming { return .Some(.PaidNeverShipped) }
+    .None
+}

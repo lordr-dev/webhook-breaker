@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Webhook Breaker</title>
+<meta name="description" content="Switch on webhook failures and see the shortest way a shop ends up charging, shipping or refunding wrongly.">
+<style>
+@font-face { font-family: Barlow; font-weight: 400; src: url(fonts/barlow-latin-400-normal.woff2) format("woff2"); font-display: swap }
+@font-face { font-family: Barlow; font-weight: 600; src: url(fonts/barlow-latin-600-normal.woff2) format("woff2"); font-display: swap }
+@font-face { font-family: "Barlow Condensed"; font-weight: 600; src: url(fonts/barlow-condensed-latin-600-normal.woff2) format("woff2"); font-display: swap }
+:root { --ink: #16265c; --soft: #53608c; --line: #b9c4e0; --sheet: #fff; --desk: #e3e9f6; --parcel: #a9641b; --fault: #c4122f; --safe: #08704a }
+* { box-sizing: border-box }
+html { -webkit-text-size-adjust: 100% }
+body { margin: 0; background: var(--desk); color: var(--ink); font: 400 17px/1.5 Barlow, "Helvetica Neue", Arial, sans-serif }
+a { color: inherit; text-underline-offset: 3px }
+button { font: inherit; color: inherit }
+:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px }
+.page { display: grid; grid-template-columns: 340px minmax(0, 1fr); max-width: 1160px; margin: 0 auto; min-height: 100vh }
+.setup { padding: 32px 28px 40px 24px }
+h1 { font: 600 34px/1 "Barlow Condensed", "Arial Narrow", Arial, sans-serif; margin: 0 0 10px }
+.setup > p { margin: 0 0 24px; color: var(--soft) }
+fieldset { border: 0; margin: 0 0 24px; padding: 0 }
+legend { font-weight: 600; padding: 0; margin-bottom: 6px }
+.switch { display: grid; grid-template-columns: 22px 1fr; gap: 12px; padding: 9px 0; border-top: 1px solid var(--line); cursor: pointer }
+.switch input { width: 20px; height: 20px; margin: 3px 0 0; accent-color: var(--ink) }
+#failures .switch input { accent-color: var(--fault) }
+.switch b { display: block; font-weight: 600; line-height: 1.35 }
+.switch span span { display: block; color: var(--soft); font-size: 15px; line-height: 1.35 }
+.actions { display: flex; flex-wrap: wrap; gap: 6px 20px }
+.plain { background: none; border: 0; padding: 8px 0; min-height: 44px; text-decoration: underline; text-underline-offset: 3px; cursor: pointer }
+.result { background: var(--sheet); padding: 32px 40px 56px }
+h2 { font: 600 clamp(36px, 5.4vw, 58px)/1 "Barlow Condensed", "Arial Narrow", Arial, sans-serif; margin: 0 0 12px; text-wrap: balance }
+.broken h2 { color: var(--fault) }
+.safe h2 { color: var(--safe) }
+.advice { margin: 0; max-width: 60ch }
+.apply { background: var(--ink); color: #fff; border: 0; border-radius: 3px; padding: 10px 16px; min-height: 44px; margin-top: 16px; font-weight: 600; cursor: pointer }
+.apply:hover { background: #0c1740 }
+.lanes { position: sticky; top: 0; z-index: 1; background: var(--sheet); display: grid; grid-template-columns: repeat(3, 1fr); text-align: center; font-weight: 600; padding: 28px 0 8px }
+ol { list-style: none; margin: 0; padding: 0 }
+li { position: relative; padding: 0 0 4px }
+li svg { display: block; width: 100%; height: 74px; overflow: visible }
+.say { position: relative; background: var(--sheet); padding: 2px 0 14px }
+.say h3 { font-size: 18px; line-height: 1.3; font-weight: 600; margin: 0 }
+.say p { margin: 2px 0 0; max-width: 62ch }
+.fault .say h3 { color: var(--fault) }
+.tally { color: var(--soft); font-size: 15px }
+.tally b { color: var(--fault); font-weight: 600 }
+.lane { stroke: var(--line); stroke-width: 2 }
+.go { stroke: var(--ink); stroke-width: 2.5; fill: none }
+.go.back { stroke-dasharray: 5 5 }
+.bad { stroke: var(--fault); stroke-width: 3; fill: none }
+.box { fill: var(--parcel) }
+.go.box-line { stroke: var(--parcel) }
+svg text { font: 600 14px Barlow, Arial, sans-serif; fill: var(--ink); text-anchor: middle; paint-order: stroke; stroke: var(--sheet); stroke-width: 5px; stroke-linejoin: round }
+svg text.parcel { fill: var(--parcel) }
+svg text.wrong { fill: var(--fault) }
+.notes { margin-top: 36px; padding-top: 20px; border-top: 1px solid var(--line); color: var(--soft); font-size: 15px; max-width: 66ch }
+.notes h2 { font: 600 17px/1.4 Barlow, Arial, sans-serif; color: var(--ink); margin: 0 0 4px }
+.notes p { margin: 0 0 10px }
+.peek { display: none }
+[hidden] { display: none !important }
+@media (max-width: 820px) {
+  .page { display: block }
+  .setup { padding: 24px 20px 12px }
+  .result { padding: 28px 20px 48px }
+  .peek { display: flex; justify-content: space-between; align-items: center; gap: 16px; position: fixed; inset: auto 0 0; z-index: 2; min-height: 56px; padding: 8px 20px calc(8px + env(safe-area-inset-bottom)); background: var(--sheet); border-top: 2px solid var(--line); font-weight: 600; line-height: 1.25; text-decoration: none }
+  .peek span:last-child { font-weight: 400; text-decoration: underline; text-underline-offset: 3px; white-space: nowrap }
+  .peek.broken { color: var(--fault); border-color: var(--fault) }
+  .peek.safe { color: var(--safe); border-color: var(--safe) }
+}
+</style>
+</head>
+<body>
+<div class="page">
+  <form class="setup" id="setup" autocomplete="off">
+    <h1>Webhook Breaker</h1>
+    <p>A customer pays, a webhook tells the shop, the shop ships. Pick what goes wrong and see the shortest way it ends badly.</p>
+    <fieldset id="failures"><legend>What goes wrong</legend></fieldset>
+    <fieldset id="fixes"><legend>What the shop does about it</legend></fieldset>
+    <div class="actions">
+      <button type="button" class="plain" id="everything">Break everything</button>
+      <button type="button" class="plain" id="clear">Clear</button>
+      <button type="button" class="plain" id="share">Copy link</button>
+    </div>
+  </form>
+  <main class="result" id="result">
+    <div role="status" aria-live="polite">
+      <h2 id="headline">Loading</h2>
+      <p class="advice" id="advice"></p>
+    </div>
+    <button type="button" class="apply" id="apply" hidden></button>
+    <div id="replay" hidden>
+      <div class="lanes" aria-hidden="true"><span>Customer</span><span>Shop</span><span>Provider</span></div>
+      <ol id="steps"></ol>
+    </div>
+    <section class="notes">
+      <h2>What this covers</h2>
+      <p>One order, one shop, one imaginary payment provider. Each failure can happen up to twice, and every order of events is tried. If the server crashes, the provider sends the webhook again. The cleanup job waits until no payment webhook is still on its way.</p>
+      <p>It runs in your browser and connects to nothing. It is a model for thinking with, not a test of your own code.</p>
+      <p>The checker is written in <a href="https://github.com/anomalyco/blood">Blood</a>. <a href="https://github.com/rajprasad19/webhook-breaker">Source code and Terminal version</a></p>
+    </section>
+  </main>
+</div>
+<a class="peek" id="peek" href="#result" hidden><span id="peek-text"></span><span>See how</span></a>
+<noscript>Webhook Breaker needs JavaScript.</noscript>
+<script type="module">
+const FAILURES = [
+  ["duplicate", "Sent twice", "The provider sends the same webhook again."],
+  ["late", "Slow", "The page still says unpaid, so the customer pays again."],
+  ["lost", "Lost", "The webhook never arrives."],
+  ["reorder", "Out of order", "A newer webhook overtakes an older one."],
+  ["crash", "Crash halfway", "The server dies after shipping, before saving."],
+];
+const FIXES = [
+  ["dedupe", "Remember handled webhooks", "Ignore a payment that is already marked paid."],
+  ["idempotency", "Use idempotency keys", "Repeating a payment or shipment changes nothing."],
+  ["verify", "Check the payment first", "Ask the provider for its current status before shipping."],
+  ["cleanup", "Run a cleanup job", "Look for paid orders the shop never heard about."],
+];
+const ALL = [...FAILURES, ...FIXES];
+const $ = (id) => document.getElementById(id);
+const NS = "http://www.w3.org/2000/svg";
+
+function addSwitches(into, list) {
+  for (const [name, title, text] of list) {
+    const label = document.createElement("label");
+    label.className = "switch";
+    const box = Object.assign(document.createElement("input"), { type: "checkbox", name });
+    const words = document.createElement("span");
+    const b = document.createElement("b"); b.textContent = title;
+    const more = document.createElement("span"); more.textContent = text;
+    words.append(b, more); label.append(box, words); into.append(label);
+  }
+}
+addSwitches($("failures"), FAILURES);
+addSwitches($("fixes"), FIXES);
+const box = (name) => $("setup").elements[name];
+
+// The link: #duplicate,crash/dedupe
+function readLink() {
+  const names = decodeURIComponent(location.hash.slice(1)).split(/[,/]/);
+  for (const [name] of ALL) box(name).checked = names.includes(name);
+}
+const chosen = (list) => list.filter(([name]) => box(name).checked).map(([name]) => name).join(",");
+const link = () => `#${chosen(FAILURES)}/${chosen(FIXES)}`;
+
+function el(tag, attrs, text) {
+  const e = document.createElementNS(NS, tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text) e.textContent = text;
+  return e;
+}
+
+// Lanes sit at 1/6, 3/6 and 5/6 of the width, under their headings.
+function draw(svg, step, parcels) {
+  const w = svg.clientWidth || 340, X = [w / 6, w / 2, w * 5 / 6], [customer, shop, provider] = X;
+  svg.setAttribute("viewBox", `0 0 ${w} 74`);
+  svg.replaceChildren(...X.map((x) => el("line", { class: "lane", x1: x, x2: x, y1: 0, y2: 74 })));
+  const arrow = (from, to, y, label, cls = "go", textCls = "") => {
+    const d = Math.sign(to - from), end = to - d * 5;
+    svg.append(el("path", { class: cls, d: `M${from + d * 5} ${y}H${end}M${end - d * 8} ${y - 6}L${end} ${y}L${end - d * 8} ${y + 6}` }));
+    svg.append(el("text", { x: (from + to) / 2, y: y - 9, class: textCls }, label));
+  };
+  const cross = (x, y) => svg.append(el("path", { class: "bad", d: `M${x - 8} ${y - 8}L${x + 8} ${y + 8}M${x + 8} ${y - 8}L${x - 8} ${y + 8}` }));
+  const parcel = (y) => {
+    arrow(shop, customer, y, parcels.now > 1 ? "2nd parcel" : "parcel", "go box-line", parcels.now > 1 ? "wrong" : "parcel");
+    svg.append(el("rect", { class: "box", x: shop - 7, y: y - 7, width: 14, height: 14 }));
+  };
+  const sent = parcels.now > parcels.before;
+  switch (step.kind) {
+    case "pay": arrow(customer, provider, 42, "pays"); break;
+    case "pay_again": arrow(customer, provider, 42, "pays again", "go", "wrong"); break;
+    case "duplicate":
+      svg.append(el("path", { class: "go", d: `M${provider - 4} 26H${provider - 34}V50H${provider - 6}M${provider - 14} 44L${provider - 6} 50L${provider - 14} 56` }));
+      svg.append(el("text", { x: (shop + provider) / 2 - 14, y: 42, class: "wrong" }, "copy")); break;
+    case "lose": {
+      const mid = (shop + provider) / 2;
+      svg.append(el("path", { class: "go", d: `M${provider - 5} 42H${mid + 14}` })); cross(mid, 42);
+      svg.append(el("text", { x: mid, y: 24, class: "wrong" }, "lost")); break;
+    }
+    case "deliver_paid": arrow(provider, shop, 26, "paid"); if (sent) parcel(60); break;
+    case "crash": arrow(provider, shop, 26, "paid"); if (sent) parcel(60); cross(shop, sent ? 38 : 48);
+      svg.append(el("text", { x: shop + 34, y: sent ? 55 : 60, class: "wrong" }, "crash")); break;
+    case "refund": arrow(provider, customer, 42, "refund"); break;
+    case "deliver_refund": arrow(provider, shop, 42, "refunded"); break;
+    case "cleanup": arrow(shop, provider, 26, "any missed?", "go back"); if (sent) parcel(60); break;
+  }
+}
+
+function tally(step, last) {
+  const p = document.createElement("p");
+  p.className = "tally";
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const part = (text, wrong) => { const e = document.createElement(wrong ? "b" : "span"); e.textContent = text; return e; };
+  p.append("So far: ", part(plural(step.charges, "charge", "charges"), step.charges > 1), ", ",
+    part(plural(step.shipments, "parcel", "parcels"), last && (step.shipments > 1 || step.record === "refunded" || step.waiting === 0 && step.shipments === 0)),
+    `. The shop's records say ${step.record}.`);
+  return p;
+}
+
+let wasm, shown = [];
+function check() {
+  const bits = ALL.reduce((sum, [name], i) => sum | (box(name).checked ? 1 << i : 0), 0);
+  let size = 16384;
+  for (;;) {
+    const at = wasm.blood_alloc(size, 16) >>> 0;
+    if (!at) throw new Error("out of memory");
+    const need = wasm.wb_check(bits, at, size) >>> 0;
+    const text = need <= size ? new TextDecoder().decode(new Uint8Array(wasm.memory.buffer, at, need)) : null;
+    wasm.blood_free(at, size);
+    if (text !== null) return JSON.parse(text);
+    size = need;
+  }
+}
+
+function show() {
+  const r = check();
+  $("result").className = `result ${r.verdict}`;
+  $("headline").textContent = r.headline;
+  $("advice").textContent = r.advice;
+  $("peek").className = `peek ${r.verdict}`;
+  $("peek-text").textContent = r.headline;
+  $("peek").lastElementChild.textContent = r.verdict === "broken" ? "See how" : "Details";
+  const fix = FIXES.find(([name]) => name === r.fix);
+  $("apply").hidden = !fix;
+  if (fix) { $("apply").textContent = `Switch on: ${fix[1].toLowerCase()}`; $("apply").dataset.fix = r.fix; }
+  $("replay").hidden = r.steps.length === 0;
+  let before = 0;
+  shown = r.steps.map((step, i) => {
+    const li = document.createElement("li");
+    if (step.fault) li.className = "fault";
+    const svg = el("svg", { "aria-hidden": "true" });
+    const say = document.createElement("div"); say.className = "say";
+    const h = document.createElement("h3"); h.textContent = `${i + 1}. ${step.title}`;
+    const p = document.createElement("p"); p.textContent = step.detail;
+    say.append(h, p, tally(step, i === r.steps.length - 1)); li.append(svg, say);
+    const parcels = { before, now: step.shipments }; before = step.shipments;
+    return { li, svg, step, parcels };
+  });
+  $("steps").replaceChildren(...shown.map((s) => s.li));
+  redraw();
+}
+const redraw = () => { for (const s of shown) draw(s.svg, s.step, s.parcels); };
+const changed = () => { history.replaceState(null, "", link()); show(); };
+
+$("setup").addEventListener("change", changed);
+$("setup").addEventListener("submit", (e) => e.preventDefault());
+$("everything").onclick = () => { for (const [n] of FAILURES) box(n).checked = true; for (const [n] of FIXES) box(n).checked = false; changed(); };
+$("clear").onclick = () => { for (const [n] of ALL) box(n).checked = false; changed(); };
+$("apply").onclick = () => { box($("apply").dataset.fix).checked = true; changed(); if ($("apply").hidden) $("everything").focus(); };
+$("share").onclick = async () => {
+  history.replaceState(null, "", link());
+  try { await navigator.clipboard.writeText(location.href); $("share").textContent = "Link copied"; }
+  catch { $("share").textContent = "Copy it from the address bar"; }
+  setTimeout(() => { $("share").textContent = "Copy link"; }, 2500);
+};
+addEventListener("hashchange", () => { readLink(); show(); });
+addEventListener("resize", redraw);
+// On a phone the result is below the switches, so a bar shows it until it is in view.
+$("peek").onclick = (e) => { e.preventDefault(); $("result").scrollIntoView({ behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" }); };
+new IntersectionObserver(([seen]) => { $("peek").hidden = !wasm || seen.isIntersecting; }, { rootMargin: "0px 0px -120px 0px" }).observe($("headline"));
+
+try {
+  const bytes = await (await fetch("webhook_breaker.wasm").then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r; })).arrayBuffer();
+  wasm = (await WebAssembly.instantiate(bytes, {})).instance.exports;
+  wasm.__wasm_call_ctors?.();
+  if (location.hash.length < 2) { box("duplicate").checked = box("crash").checked = box("dedupe").checked = true; } else readLink();
+  show();
+  $("peek").hidden = $("headline").getBoundingClientRect().top < innerHeight - 120;
+} catch (e) {
+  $("headline").textContent = "The checker didn't load";
+  $("advice").textContent = "Reload the page. If that doesn't help, your browser may be blocking WebAssembly.";
+  console.error(e);
+}
+</script>
+</body>
+</html>
